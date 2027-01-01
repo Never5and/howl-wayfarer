@@ -379,7 +379,7 @@ const panorama=(()=>{
     // A high pixel ratio on an Android car display must not place the
     // renderer under the old handset cap of 1570px across the entire view.
     ratio(renderer,box){
-      const dpr=devicePixelRatio||1,edge=Math.max(box.width,box.height);
+      const dpr=window.N5Display.density(),edge=Math.max(box.width,box.height);
       const full=renderer.mesh?.detail==='full';
       if(!this.active){
         const cap=renderer.soft?(full?815:702):renderer.small?1570:2920;
@@ -1664,7 +1664,7 @@ const uniforms=['uBank','uWay','uSnow','uBookA','uBookB','uGrove','uBlossom','uS
 class Brush {
   constructor(surface){
     this.canvas=surface;
-    const config={alpha:false,antialias:true,depth:true,powerPreference:'high-performance',preserveDrawingBuffer:false};
+    const config={alpha:false,antialias:!window.N5Display.low,depth:true,powerPreference:'high-performance',preserveDrawingBuffer:false};
     const g=this.g=surface.getContext('webgl2',{...config,failIfMajorPerformanceCaveat:true})||
       surface.getContext('webgl2',{...config,antialias:false});
     if(!g)throw Error('请开启浏览器的图形加速和 WebGL 2');
@@ -1855,8 +1855,8 @@ class Brush {
     try{return await task;}finally{this.pending.delete(key);}
   }
   async ready(progress){
-    const first=this.soft||data.media?'draft':this.small?'quick':'full';
-    this.autoQuality=first;
+    const first=window.N5Display.low||this.soft||data.media?'draft':this.small?'quick':'full';
+    this.autoQuality=first;if(window.N5Display.low)this.limited=true;
     progress(.025);
     const [primary,primer]=await Promise.all([
       this.geometry(first),
