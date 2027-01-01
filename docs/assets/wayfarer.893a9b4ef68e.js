@@ -273,7 +273,7 @@ class Journey{
 // a computer and a phone. Only the UI is scaled. The drawing buffer has an
 // independent pixel budget, and the world always has a single optical centre.
 const panorama=(()=>{
-  const p=new URLSearchParams(location.search),hint=p.get('livis');
+  const p=new URLSearchParams(location.search),hint=p.get('livis')??(window.N5Display.wide?'1':null);
   const prefer=p.get('side'),key='wayfarer/monitor/1';
   const value={mode:'auto',side:'left',pixels:'auto'};
   const valid={mode:['auto','wide','normal'],side:['left','right'],pixels:['auto','fast','native']};
@@ -381,6 +381,7 @@ const panorama=(()=>{
     ratio(renderer,box){
       const dpr=window.N5Display.density(),edge=Math.max(box.width,box.height);
       const full=renderer.mesh?.detail==='full';
+      if(window.N5Display.best&&!renderer.soft)return Math.min(dpr,renderer.maxSize/edge);
       if(!this.active){
         const cap=renderer.soft?(full?815:702):renderer.small?1570:2920;
         return Math.min(dpr*(!renderer.small&&!renderer.soft&&full?1.16:1.),cap/edge,2);
@@ -390,7 +391,7 @@ const panorama=(()=>{
       const limit=renderer.soft?(full?1140:984):native?6144:fast?2560:Math.min(5312,3540*budget);
       const n=renderer.soft?550000:native?10616832:fast?1920000:3670000*budget*budget;
       const goal=native?dpr:Math.min(3,dpr*(fast?1:1.09));
-      return Math.min(goal,limit/edge,Math.sqrt(n/area),renderer.maxSize/edge);
+      return Math.min(goal,limit/edge,Math.sqrt(Math.min(n,window.N5Display.pixels())/area),renderer.maxSize/edge);
     },
     adapt(r,dt){
       if(!this.active||!dt||value.pixels!=='auto'||r.soft||document.hidden)return;
@@ -1664,7 +1665,7 @@ const uniforms=['uBank','uWay','uSnow','uBookA','uBookB','uGrove','uBlossom','uS
 class Brush {
   constructor(surface){
     this.canvas=surface;
-    const config={alpha:false,antialias:!window.N5Display.low,depth:true,powerPreference:'high-performance',preserveDrawingBuffer:false};
+    const config={alpha:false,antialias:window.N5Display.antialias,depth:true,powerPreference:'high-performance',preserveDrawingBuffer:false};
     const g=this.g=surface.getContext('webgl2',{...config,failIfMajorPerformanceCaveat:true})||
       surface.getContext('webgl2',{...config,antialias:false});
     if(!g)throw Error('请开启浏览器的图形加速和 WebGL 2');
@@ -1855,7 +1856,7 @@ class Brush {
     try{return await task;}finally{this.pending.delete(key);}
   }
   async ready(progress){
-    const first=window.N5Display.low||this.soft||data.media?'draft':this.small?'quick':'full';
+    const first=window.N5Display.best&&!this.soft?'full':window.N5Display.low||this.soft||data.media?'draft':this.small?'quick':'full';
     this.autoQuality=first;if(window.N5Display.low)this.limited=true;
     progress(.025);
     const [primary,primer]=await Promise.all([
