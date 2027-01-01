@@ -282,6 +282,7 @@ const panorama=(()=>{
     if(saved)for(const k in value)if(valid[k].includes(saved[k]))value[k]=saved[k];
   }catch{}
   if(prefer==='left'||prefer==='right')value.side=prefer;
+  value.pixels=['fast','auto','native'][N5Display.rank];
   const vehicle=/livis|lixiang|liauto|Li[ _-]?OS\b/i.test(navigator.userAgent);
   const coarse=matchMedia('(any-pointer:coarse)');
   let sawPanorama=false,forced=hint==='1'?'wide':hint==='0'?'normal':'',stamp='';
@@ -334,6 +335,9 @@ const panorama=(()=>{
     change(k,v){
       if(!valid[k]?.includes(v))return;
       if(k==='mode')forced='';
+      if(k==='pixels'&&N5Display.rank!==['fast','auto','native'].indexOf(v)){
+        N5Display.set({fast:'8155',auto:'balanced',native:'full'}[v]);return;
+      }
       value[k]=v;
       try{localStorage.setItem(key,JSON.stringify(value));}catch{}
       this.update();
@@ -381,7 +385,7 @@ const panorama=(()=>{
     ratio(renderer,box){
       const dpr=window.N5Display.density(),edge=Math.max(box.width,box.height);
       const full=renderer.mesh?.detail==='full';
-      if(window.N5Display.best&&!renderer.soft)return Math.min(dpr,renderer.maxSize/edge);
+      if(N5Display.high)return Math.min(dpr,renderer.maxSize/edge);
       if(!this.active){
         const cap=renderer.soft?(full?815:702):renderer.small?1570:2920;
         return Math.min(dpr*(!renderer.small&&!renderer.soft&&full?1.16:1.),cap/edge,2);
@@ -918,7 +922,7 @@ class JoinedScreens{
     if(!this.linked)return;
     this.measure();
     const a=painter.ar;
-    const level=painter.soft?0:this.secondary&&painter.limited&&painter.quality==='auto'?
+    const level=this.secondary&&painter.limited&&painter.quality==='auto'?
       meshKeys.indexOf(painter.autoQuality):Math.max(...meshKeys.map((name,i)=>painter.pool.has(name)?i:0));
     const snapshot=[a,level,canvas.height].join('/');
     if(!force&&this.lastMetrics===snapshot)return;
@@ -996,7 +1000,7 @@ class JoinedScreens{
     if(this.frames.length>14)this.frames.shift();
   }
   capture(ts){
-    const s=sim,c=cam,w=weather,requested=painter.soft?0:meshKeys.indexOf(painter.mesh.detail);
+    const s=sim,c=cam,w=weather,requested=meshKeys.indexOf(painter.mesh.detail);
     const common=Math.min(requested,this.remoteDetail);
     if(this.lastMetrics&&this.peerHeight&&!painter.pool.has(meshKeys[common]))this.prepare(common);
     // i0–5 time and path, 6–11 optical pose, 12–17 four season weights
@@ -1641,10 +1645,117 @@ class Orchard{
 // A WebGL 2 renderer with a rigid articulated actor, a light map, and a
 // single composited picture plane. Local and hosted builds share the same renderer.
 const nextPaint=()=>new Promise(done=>requestAnimationFrame(done));
+// Small offline RFC 1951 reader for car WebViews built before DecompressionStream.
+// Limited to one of the game's known, size-bounded gzip members.
+function n5UnpackScene(bytes){
+  const fail=()=>{throw Error('场景压缩包损坏，请重新加载。');};
+  if(bytes.byteLength<18||bytes[0]!==31||bytes[1]!==139||bytes[2]!==8||(bytes[3]&224))fail();
+  let view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  let end=bytes.byteLength-8,n=view.getUint32(end+4,true),start=10;
+  if(!n||n>96*1024*1024)fail();
+  let flags=bytes[3];
+  if(flags&4)start+=2+view.getUint16(start,true);
+  for(let f of [8,16])if(flags&f){while(start<end&&bytes[start++]){}}
+  if(flags&2)start+=2;
+  if(start>=end)fail();
+  let at=start*8,until=end*8;
+  const out=new Uint8Array(n);let count=0;
+  function look(width){
+     let i=at>>>3;
+     return ((bytes[i]|(bytes[i+1]<<8)|(bytes[i+2]<<16))>>>(at&7))&((1<<width)-1);
+  }
+  function take(width){const q=look(width);at+=width;if(at>until)fail();return q;}
+  function tree(lengths){
+    let hist=new Uint16Array(16),next=new Uint16Array(16),width=0;
+    for(const v of lengths)if(v){if(v>15)fail();hist[v]++;width=Math.max(width,v);}
+    const table=new Uint32Array(1<<width);
+    let control=0;
+    for(let i=1;i<=width;i++){
+       control=(control+hist[i-1])<<1;
+       if(control+hist[i]>1<<i)fail();
+       next[i]=control;
+    }
+    for(let i=0;i<lengths.length;i++){
+       const l=lengths[i];if(!l)continue;
+       let code=next[l]++,index=0;
+       for(let bit=0;bit<l;bit++){index=index*2+(code&1);code>>>=1;}
+       for(let j=index;j<table.length;j+=1<<l)table[j]=l<<16|i;
+    }
+    return {table,width};
+  }
+  function symbol(t){
+     const v=t.table[look(t.width)];
+     if(!v)fail();
+     at+=v>>>16;
+     if(at>until)fail();
+     return v&65535;
+  }
+  const runs=[3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const lengths=[1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  let final=0,fixedD,fixedR;
+  while(!final){
+    final=take(1);
+    let kind=take(2),lit,dist;
+    if(!kind){
+       at=(at+7)&~7;
+       let m=take(16);
+       if((m^take(16))!==65535||at+m*8>until||count+m>n)fail();
+       out.set(bytes.subarray(at>>3,(at>>3)+m),count);
+       at+=m*8;count+=m;continue;
+    }
+    if(kind===3)fail();
+    if(kind===1){
+       lit=fixedR||(fixedR=tree(Array.from({length:288},(_,i)=>i<144?8:i<256?9:i<280?7:8)));
+       dist=fixedD||(fixedD=tree(new Uint8Array(32).fill(5)));
+    }else{
+       let a=take(5)+257,b=take(5)+1,c=take(4)+4;
+       if(a>286)fail();
+       let lens=new Uint8Array(19),order=[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+       for(let i=0;i<c;i++)lens[order[i]]=take(3);
+       let code=tree(lens),arr=[];
+       while(arr.length<a+b){
+          let s=symbol(code);
+          if(s<16)arr.push(s);
+          else{
+             if(s===16&&!arr.length)fail();
+             let v=s===16?arr[arr.length-1]:0,k=s===16?3+take(2):s===17?3+take(3):11+take(7);
+             if(arr.length+k>a+b)fail();
+             while(k--)arr.push(v);
+          }
+       }
+       if(!arr[256])fail();
+       lit=tree(arr.slice(0,a));dist=tree(arr.slice(a));
+    }
+    while(true){
+        let id=symbol(lit);
+        if(id<256){if(count>=n)fail();out[count++]=id;continue;}
+        if(id===256)break;
+        if(id>285)fail();
+        id-=257;
+        let k=runs[id]+take(id<8||id===28?0:(id>>2)-1);
+        let d=symbol(dist);if(d>=30)fail();
+        let offset=lengths[d]+take(d<4?0:(d>>1)-1);
+        if(offset>count||count+k>n)fail();
+        while(k--){out[count]=out[count-offset];count++;}
+    }
+  }
+  if(count!==n||Math.ceil(at/8)!==end)fail();
+  const crcTable=new Uint32Array(256);
+  for(let j=0;j<256;j++){let v=j;for(let k=0;k<8;k++)v=(v&1)?(v>>>1)^0xedb88320:(v>>>1);crcTable[j]=v;}
+  let crc=0xffffffff;
+  for(let i=0;i<n;i++)crc=crcTable[(crc^out[i])&255]^(crc>>>8);
+  if((~crc>>>0)!==view.getUint32(end,true))fail();
+  return out;
+}
+async function n5Unpack(source){
+ const bytes=source instanceof Uint8Array?source:new Uint8Array(source instanceof Blob?await source.arrayBuffer():source);
+ if(typeof DecompressionStream!=='function')return n5UnpackScene(bytes);
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return new Uint8Array(await new Response(stream).arrayBuffer());
+}
 async function bodyBuffers(name){
   const source=await assetBlob('body-'+name);
-  if(!window.DecompressionStream)throw Error('请使用支持 DecompressionStream 的现代浏览器');
-  const p=new Uint8Array(await new Response(source.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  const p=await n5Unpack(source);
   const [n,t]=model[name],v=new Uint8Array(n*12),i16=new Int16Array(v.buffer);
   if(p.length!==v.length+t*12)throw Error('不完整的模型数据');
   for(let i=0;i<12;i++)for(let j=0;j<n;j++)v[12*j+i]=p[n*i+j];
@@ -1683,7 +1794,7 @@ class Brush {
     const dyes=new Uint8Array(2048);
     model.inks.forEach((row,i)=>{dyes.set(row.slice(0,4),4*i);dyes.set(row.slice(4),1024+4*i);});
     g.texImage2D(g.TEXTURE_2D,0,g.RGBA8,256,2,0,g.RGBA,g.UNSIGNED_BYTE,dyes);
-    this.side=this.soft?256:this.small?(panorama.active?1536:1280):2048;
+    this.side=Math.min(this.maxSize,this.soft?768:2048);
     this.shade=g.createFramebuffer();
     g.bindFramebuffer(g.FRAMEBUFFER,this.shade);
     this.atlas=this.texture(13,g.NEAREST);
@@ -1801,13 +1912,7 @@ class Brush {
     let image,url;
     try{
       if(globalThis.createImageBitmap){
-        // Low-memory devices use smaller textures. Keep the full paintings
-        // embedded so a desktop can still zoom into the original artwork.
         const opts={premultiplyAlpha:index<0?'premultiply':'none',colorSpaceConversion:'none'};
-        if(!primer&&(this.soft||this.small&&!panorama.active)){
-          opts.resizeWidth=index>=0?1152:996;
-          opts.resizeQuality='medium';
-        }
         try{image=await createImageBitmap(file,opts);}catch(_){}
       }
       if(!image){
@@ -1856,14 +1961,16 @@ class Brush {
     try{return await task;}finally{this.pending.delete(key);}
   }
   async ready(progress){
-    const first=window.N5Display.best&&!this.soft?'full':window.N5Display.low||this.soft||data.media?'draft':this.small?'quick':'full';
-    this.autoQuality=first;if(window.N5Display.low)this.limited=true;
+    // Load all three meshes and the source paintings before the trip. One
+    // model is drawn at a time. Reusing the VAOs avoids a scene restart.
+    this.autoQuality=meshKeys[N5Display.rank];
+    this.quality=this.autoQuality;
     progress(.025);
-    const [primary,primer]=await Promise.all([
-      this.geometry(first),
-      data.media?assetBlob('first-view'):Promise.resolve(null)
-    ]);
-    progress(.18);
+    for(const [i,key] of meshKeys.entries()){
+      await this.geometry(key);progress(.06+i*.06);
+    }
+    const primary=this.pool.get(this.autoQuality);
+    const primer=null;
     const sheets=data.pictures;
     this.count=0;
     let cursor=0;
@@ -1876,7 +1983,9 @@ class Brush {
     const stages=Array.from({length:this.small||this.soft?3:6},paintWorker);
     await Promise.all(stages);
     this.finishPrograms();
-    this.mesh=primary;if(this.soft)this.sketch=this.mesh;progress(1.);
+    this.mesh=primary;this.sketch=this.pool.get('draft');
+    this.warmed=true;this.fineSheets=sheets.length;
+    this.finished=new Set(sheets);progress(1.);
     this.resize();
   }
   participating(){return painter===this&&!this.g.isContextLost()&&!lost;}
@@ -2054,7 +2163,7 @@ class Brush {
     const u=this.use(this.programs.pick,sim);
     g.uniform4f(u.uScan,x*2-1,y*2-1,w,h);
     if(sim.hold!=null&&u.uTime)g.uniform1f(u.uTime,sim.hold);
-    this.actor(this.soft&&!this.rest?.done?this.sketch:this.mesh);
+    this.actor(this.mesh);
     const b=new Uint8Array(4);
     g.readPixels(0,0,1,1,g.RGBA,g.UNSIGNED_BYTE,b);
     g.bindFramebuffer(g.FRAMEBUFFER,null);g.viewport(0,0,w,h);
@@ -2107,7 +2216,7 @@ class Brush {
     if(parked){
       if(u.uTime)g.uniform1f(u.uTime,sim.hold);
       this.layDown(sim,final);
-    }else this.actor(this.soft?this.sketch:this.mesh);
+    }else this.actor(this.mesh);
     // Projected cels compare to the depth of the real mesh, but never
     // write scene depth. They are sorted from horizon to foreground.
     g.enable(g.BLEND);g.depthMask(false);
@@ -2523,7 +2632,7 @@ class Score {
 }
 const canvas=$('world'),hud=$('hud'),sim=new Journey(),cam=sim.camera,weather=sim.weather;
 const times=['暖春','盛夏','金秋','隆冬'],seals=['pink','leaves','gold','ice'];
-const levels={auto:'自动',draft:'轻量',quick:'标准',full:'精细'};
+const levels={auto:'默认',draft:'流畅',quick:'均衡',full:'高画质'};
 const rates=[.5,1,2,4,8,16];
 const groups=[...document.querySelectorAll('.panel')];
 const triggers=[...document.querySelectorAll('[data-open]')];
@@ -2580,7 +2689,7 @@ function refresh(force=false){
   for(const grade of Object.keys(levels))press($('quality'+grade),painter.quality===grade);
   const detail=duet.level&&painter.pool.has(duet.level)?duet.level:painter.mesh.detail;
   const t=model[detail][1];
-  update('gradeInfo',painter.soft?(painter.mesh.detail==='draft'?'正在使用软件渲染。启用图形加速可提升流畅度。':'软件渲染中，行走用轻量模型。停步并停下镜头后显示'+levels[painter.mesh.detail]+'细节。'):(duet.linked?'两屏同步使用':'当前使用')+levels[detail]+'模型，约 '+(t/10000).toFixed(1)+' 万个三角面。');
+  update('gradeInfo',(duet.linked?'两屏 · ':'')+levels[detail]+' · '+canvas.width+' × '+canvas.height+' · '+(t/10000).toFixed(1)+' 万个三角面');
   $('zoomOut').disabled=cam.goal<=.4701;
   $('zoomIn').disabled=cam.goal>=13.999;
 }
@@ -2626,7 +2735,7 @@ function panels(){
   for(const [i,v] of views.entries()){
     make('details','view'+i,'<span class="digit">'+i+'</span>'+v.name+'<em>'+v.tag+'</em>',()=>view(i));
   }
-  for(const [i,s] of Object.entries(levels))make('grades','quality'+i,s,()=>quality(i));
+  for(const [i,s] of Object.entries(levels))make('grades','quality'+i,s,()=>N5Display.set({auto:'auto',draft:'8155',quick:'balanced',full:'full'}[i]));
   const labels={pace:'步速',info:'操作与画质 · ?',fullscreen:'全屏 · F',photo:'保存画面 · P',hideBar:'隐藏界面 · H',parts:'细看城堡',reset:'回到全景 · 0',zoomIn:'拉近 · +',zoomOut:'拉远 · −',spin:'自动环视 · R'};
   for(const [k,v] of Object.entries(labels))$(k).dataset.tip=v;
   document.addEventListener('pointerdown',e=>{
@@ -2909,9 +3018,20 @@ function failure(e){
   $('again').hidden=false;update('phase',String(e?.message||e||'画面暂不可用。'));
   console.error(e);
 }
+N5Display.surface=()=>canvas;
+window.addEventListener('n5profile',()=>{
+ if(!loaded||lost||!painter)return;
+ const next=meshKeys[N5Display.rank];
+ if(!painter.pool.has(next))return;
+ painter.mesh=painter.pool.get(next);painter.autoQuality=painter.quality=next;
+ painter.rest=null;painter.since=null;painter.budget=1;
+ if(duet.linked)duet.level=next;
+ panorama.change('pixels',['fast','auto','native'][N5Display.rank]);
+ painter.resize();duet.metrics(true);refresh(true);
+});
 async function begin(recovered=false){
   try{
-    const lastQuality=recovered?painter?.quality:'auto';
+    const lastQuality=meshKeys[N5Display.rank];
     panorama.update();
     painter=new Brush(canvas);
     const progress=u=>{
@@ -2929,7 +3049,7 @@ async function begin(recovered=false){
     await nextPaint();
     document.body.dataset.ready='true';document.body.removeAttribute('data-error');
     score.begin();
-    painter.polish();
+    duet.metrics(true);
     if(!recovered){
       const locked=(score.enabled||score.steps.volume>0)&&score.context?.state==='suspended'&&!score.activated;
       $('notice').dataset.audio=String(locked);
