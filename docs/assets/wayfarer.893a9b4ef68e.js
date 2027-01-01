@@ -146,6 +146,7 @@ class Motion{
 }
 class Orbit {
   constructor(){
+    this.dx=this.dy=0;
     this.heading=this.yaw=DEFAULT_YAW;
     this.alt=this.pitch=DEFAULT_ELEV;
     this.goal=this.zoom=1;this.target=centre.slice();this.pivot=centre.slice();
@@ -228,11 +229,13 @@ class Orbit {
       const v=Math.trunc(this.yaw/TAU)*TAU;this.yaw-=v;this.heading-=v;
     }
   }
-  project(p){
+  // Sprites can request unshifted coordinates because their vertex shader
+  // applies the same offset as solid geometry. Public projection includes it.
+  project(p,raw=false){
     const q=minus(p,this.eye),depth=dot(q,this.look),k=this.focal/depth;
-    return [.5+dot(q,this.right)*k/this.ar,.5+dot(q,this.up)*k,depth,k];
+    return [.5+(raw?0:this.dx)+dot(q,this.right)*k/this.ar,.5+(raw?0:this.dy)+dot(q,this.up)*k,depth,k];
   }
-  ray(u,v){return vadd(this.look,vadd(scale(this.right,(u-.5)*this.ar/this.focal),scale(this.up,(v-.5)/this.focal)));}
+  ray(u,v){return vadd(this.look,vadd(scale(this.right,(u-.5-this.dx)*this.ar/this.focal),scale(this.up,(v-.5-this.dy)/this.focal)));}
 }
 const initialSeed=globalThis.crypto?.getRandomValues?.(new Uint32Array(1))[0]??Math.floor(Math.random()*0xffffffff);
 class Journey{
@@ -297,12 +300,15 @@ const panorama=(()=>{
       const offer=sufficient&&(probable||mode==='wide'||(W>=920&&ar>=1.57));
       // Use a virtual 700px-tall drawing area for the touchscreen controls.
       // Leave room at the sides for gesture regions and at the foot for OS UI.
-      const factor=wide?Math.min(W/970,Math.max(.81,Math.min(3.2,H/698))):1;
+      const roomy=!wide&&W>=800&&H>=550;
+      const factor=wide?Math.min(W/970,Math.max(.81,Math.min(3.2,H/698))):
+        roomy?Math.min(W/960,Math.max(1,Math.min(3.4,H/714))):1;
       const stampNow=[wide,offer,W,H,factor,value.side,value.pixels,mode,duet.linked,duet.right].join('|');
       if(stampNow===stamp)return;
       stamp=stampNow;
       this.active=wide;this.wide=panoramic;this.scale=factor;
       main.classList.toggle('panorama',wide);
+      main.classList.toggle('roomy',roomy);
       main.classList.toggle('shortPanorama',wide&&H/factor<603);
       main.classList.toggle('canSetScreen',offer);
       main.dataset.hand=duet.linked?(duet.right?'right':'left'):value.side;
@@ -426,6 +432,103 @@ async function assetBlob(id){
     }finally{clearTimeout(timeout);}
   }
 }
+// Units in the controls are percent of the full canvas. A preset follows
+// the physical pane even after an orientation change or a left/right swap.
+const framing=(()=>{
+  const valid=q=>Array.isArray(q)&&q.length===3&&q.every(Number.isFinite)&&
+    [-1,0,1].includes(q[0])&&Math.abs(q[1])<=42&&Math.abs(q[2])<=16;
+  const key=linked=>'wayfarer/framing/'+(linked?'duet':'solo')+'/1';
+  const read=linked=>{
+    try{const q=JSON.parse(localStorage.getItem(key(linked)));if(valid(q))return q;}catch{}
+    return [linked?-1:0,0,0];
+  };
+  let solo=read(false),pair=read(true),q=solo;
+  let stamp='',sent=0,received=0,timer,dirty=false,drag=0;
+  function save(){
+    if(duet.secondary||!dirty)return;
+    const k=key(duet.linked),value=JSON.stringify(q);
+    try{localStorage.setItem(k,value);}catch{}
+    dirty=false;
+  }
+  function seam(){return duet.linked&&duet.width?(duet.right?1-duet.width:duet.width):.5;}
+  function horizontal(){
+    const cut=seam();
+    if(!q[0])return q[1];
+    if(!duet.linked)return 20*q[0];
+    return (q[0]<0?cut-1:cut)*50;
+  }
+  function display(){
+    const x=Math.round(horizontal()),y=q[2],dual=duet.linked,legacy=dual&&duet.noFrame;
+    const next=[dual,legacy,x,y,q[0],seam().toFixed(4)].join(':');
+    if(next===stamp)return;
+    stamp=next;
+    const text=(v,l,r)=>v===0?'居中':(v<0?l:r)+' '+Math.abs(v)+'%';
+    update('frameLabel',dual?'双屏同步':'单屏');
+    update('frameLeft',dual?'左屏':'偏左');
+    update('frameRight',dual?'右屏':'偏右');
+    update('frameHint',legacy?'请在两边刷新到同一新版后重新配对。':dual?
+      '选左屏或右屏，避开中间黑边。两块屏都可以调。':'单屏和双屏的位置会分开记住。');
+    for(const [id,val,desc] of [['frameX',x,text(x,'左','右')],['frameY',y,text(y,'下','上')]]){
+      const e=$(id);
+      if(+e.value!==val)e.value=val;
+      update(id+'Value',desc);e.setAttribute('aria-valuetext',desc);e.disabled=legacy;
+    }
+    for(const b of document.querySelectorAll('[data-place]')){
+      const active=Number(b.dataset.place)===q[0]&&(q[0]!==0||!x&&!y);
+      b.setAttribute('aria-pressed',String(active));b.disabled=legacy;
+    }
+    const marker=$('frameSeam');
+    marker.hidden=!dual||seam()<.08||seam()>.92;
+    marker.style.left=((seam()-.08)/.84*100)+'%';
+  }
+  function change(setting,immediate=false){
+    if(!valid(setting)||duet.noFrame)return;
+    q=setting;display();
+    if(immediate)drag=performance.now()+120;
+    if(duet.secondary){
+      duet.wire?.send({k:'place',q,seq:++sent,drag:immediate});
+    }else{
+      if(duet.linked)pair=q;else solo=q;
+      dirty=true;clearTimeout(timer);
+      if(immediate)timer=setTimeout(save,170);else save();
+    }
+  }
+  return {
+    setup(){
+      for(const b of document.querySelectorAll('[data-place]')){
+        b.onclick=()=>{const s=Number(b.dataset.place);change([s,0,s?q[2]:0]);};
+      }
+      $('frameX').oninput=e=>change([0,+e.target.value,q[2]],true);
+      $('frameY').oninput=e=>change([q[0],q[1],+e.target.value],true);
+      window.addEventListener('pagehide',save);this.tick(0,true);display();
+    },
+    // Transition storage explicitly at the session boundary. Never let a
+    // guest's copy of the live framing overwrite its own single-screen view.
+    flush(){clearTimeout(timer);save();},
+    connect(){
+      // Each tab keeps its own solo pose even if a sibling shares localStorage.
+      q=duet.linked?pair:solo;sent=received=drag=0;stamp='';
+      this.tick(0,true);display();
+    },
+    display,
+    receive(m){
+      if(!duet.secondary&&valid(m.q)&&Number.isSafeInteger(m.seq)&&m.seq>received){
+        received=m.seq;change(m.q,m.drag===true);
+      }
+    },
+    echo(m){
+      if(valid(m.q)&&Number.isSafeInteger(m.ack)&&m.ack>=sent){q=m.q;display();}
+    },
+    packet(c){return {q,ack:received,dx:c.dx,dy:c.dy};},
+    tick(dt,force=false){
+      if(duet.secondary&&!force)return;
+      const c=cam,scale=force||reduced||performance.now()<drag?1:1-Math.exp(-dt*14.5);
+      const follow=(old,to)=>Math.abs(old-to)<.00002?to:mix(old,to,scale);
+      c.dx=follow(c.dx,duet.noFrame?0:horizontal()/100);
+      c.dy=follow(c.dy,duet.noFrame?0:q[2]/100);
+    }
+  };
+})();
 /* PeerJS 1.5.5, https://www.npmjs.com/package/peerjs/v/1.5.5
  * Browser bundle. Local changes: defer initialization until pairing,
  * remove the source-map link and the default STUN/TURN configuration.
@@ -727,6 +830,7 @@ class JoinedScreens{
     $('pairButton').classList.toggle('waiting',pending);
     $('choosePane').hidden=stage!=='choose';
     $('linkedPane').hidden=!on;
+    $('pairPosition').hidden=stage!=='choose'&&!on;
     $('codePane').hidden=!(pending||stage==='enter');
     $('pinPad').hidden=stage!=='enter';
     $('pairGo').hidden=pending&&guest;
@@ -752,6 +856,7 @@ class JoinedScreens{
   }
   begin(kind){
     if(!loaded||lost||document.hidden){this.stop();return;}
+    framing.flush();this.noFrame=false;
     this.linked=true;this.secondary=!!this.seat;this.flip=false;this.frames=[];
     this.picture=this.secondary?sim:new Journey();this.clock=null;this.rtt=Infinity;
     this.lastMetrics='';this.remoteRatio=painter.ar;this.remoteDetail=0;
@@ -760,7 +865,7 @@ class JoinedScreens{
     this.code='';this.show('live');
     const root=document.documentElement;
     root.classList.add('linked');root.classList.toggle('guest',this.secondary);
-    this.layout();this.metrics(true);this.wire.send({k:'pulse',at:performance.now()});
+    this.layout();framing.connect();this.metrics(true);this.wire.send({k:'pulse',at:performance.now()});
     heldKeys.clear();sim.hold=null;
     if(this.secondary)score.listenFromHost(true);
     openPanel();hide(false);
@@ -768,12 +873,14 @@ class JoinedScreens{
   }
   stop(msg=''){
     const on=this.linked,guest=this.secondary;
+    if(on)framing.flush();this.noFrame=false;
     this.wire?.close();this.wire=null;
     this.linked=this.secondary=this.flip=false;this.frames.length=0;
     this.picture=null;this.shift=this.width=0;this.level='';this.code='';
     const root=document.documentElement;root.classList.remove('linked','guest');delete root.dataset.pane;
     this.show('choose',on?'':msg);
     if(!on){if(msg&&asking!=='pair')logStatus(msg,3000);return;}
+    framing.connect();
     if(guest){
       sim.aimAt=null;sim.draggingMap=false;sim.walkedFrom=null;
       weather.aim(weather.target,1.55);weather.until=22;
@@ -802,6 +909,7 @@ class JoinedScreens{
     const own=painter.ar,other=this.remoteRatio||own;
     this.width=own/(own+other);
     this.shift=this.right?1-this.width:this.width-1;
+    if(asking==='framing')framing.display();
   }
   aspect(local){return this.linked?local+(this.remoteRatio||local):local;}
   globalX(x){return this.linked?.5*(1+this.shift)+(x-.5)*this.width:x;}
@@ -814,13 +922,15 @@ class JoinedScreens{
     const snapshot=[a,level,canvas.height].join('/');
     if(!force&&this.lastMetrics===snapshot)return;
     this.lastMetrics=snapshot;
-    this.wire.send({k:'screen',a,level,height:canvas.height});
+    this.wire.send({k:'screen',a,level,height:canvas.height,framing:1});
   }
   read(m){
     if(!this.linked)return;
     const now=performance.now();
     if(m.k==='screen'&&Number.isFinite(m.a)&&m.a>.24&&m.a<8&&[0,1,2].includes(m.level)){
+      this.noFrame=m.framing!==1;
       this.remoteRatio=m.a;this.remoteDetail=m.level;this.measure();
+      framing.display();
       if(Number.isFinite(m.height))this.peerHeight=clamp(m.height,120,10000);
       return;
     }
@@ -844,6 +954,10 @@ class JoinedScreens{
         v.slice(12,16).some(a=>a<0||a>1)||!Number.isInteger(v[18])||v[18]<-1||v[18]>=views.length||
         Math.abs(v[1])>1e10||Math.abs(v[0])>1e9||Math.abs(v[6])>1000||Math.abs(v[7])>PI||
         Math.hypot(...v.slice(9,12))>150||Math.hypot(...v.slice(21,24))>150)return;
+      if(!this.noFrame&&(![m.dx,m.dy].every(Number.isFinite)||Math.abs(m.dx)>.5||Math.abs(m.dy)>.161)){
+        if(m.dx!==undefined||m.dy!==undefined)return;
+      }
+      if(!this.noFrame)framing.echo(m);
       this.lastRemote=m.stamp;
       if(this.clock===null)this.clock=m.stamp-now;
       this.record(m);
@@ -852,6 +966,7 @@ class JoinedScreens{
       if(!painter.pool.has(meshKeys[v[25]]))this.prepare(v[25]);
       return;
     }
+    if(m.k==='place'){framing.receive(m);return;}
     if(m.k==='turn'){this.turn();return;}
     if(m.k!=='control'||!Array.isArray(m.args)||m.args.length>4||!m.args.every(Number.isFinite))return;
     const [x,y,z,bone]=m.args;
@@ -888,7 +1003,7 @@ class JoinedScreens{
     const v=[s.time,s.distance,s.rate,s.rounds,+s.playing,+(s.aimAt!==null),
       c.yaw,c.pitch,c.zoom,...c.pivot,...w.current,w.target,w.mode,c.view,+c.spin,c.part,...c.target,
       +hud.inert,common,requested,+s.draggingMap];
-    const packet={k:'picture',stamp:ts,v};
+    const packet={k:'picture',stamp:ts,v,...framing.packet(c)};
     // Sample the exact same packet stream in both windows. A two-frame
     // interpolation delay absorbs normal packet jitter and independent rAF.
     if(ts-this.lastSent>=12.5){
@@ -906,6 +1021,7 @@ class JoinedScreens{
     scene.time=get(0);scene.distance=get(1);scene.rate=v[2];scene.rounds=v[3];scene.playing=!!v[4];
     scene.aimAt=v[5]?scene.distance:null;scene.draggingMap=!!v[27];
     c.heading=c.yaw=mix(a.v[6],wrappedAngle(a.v[6],b.v[6]),u);
+    c.dx=this.noFrame?0:mix(a.dx||0,b.dx||0,u);c.dy=this.noFrame?0:mix(a.dy||0,b.dy||0,u);
     c.alt=c.pitch=get(7);c.goal=c.zoom=get(8);c.pivot=[get(9),get(10),get(11)];
     for(let j=0;j<4;j++)w.current[j]=get(12+j);
     w.target=v[16];w.mode=v[17];c.view=v[18];c.spin=!!v[19];c.part=v[20];
@@ -1316,8 +1432,8 @@ class Orchard{
         if(id>=33&&x*x+y*y>(a.near?441:129*129))continue;
         const range=Math.hypot(x,y),p=cam.focal/depth;
         const w=proportions[id]*a.h, width=p*w, height=a.h*p;
-        const base=.5+p*(x*up[0]+y*up[1]-h*up[2]);
-        const u=.5+p*(x*right[0]+y*right[1])/cam.ar;
+        const base=.5+cam.dy+p*(x*up[0]+y*up[1]-h*up[2]);
+        const u=.5+cam.dx+p*(x*right[0]+y*right[1])/cam.ar;
         const f=width*(id===1?.22:id===2?.322:.72);
         if(base>1.09+f||base+height*1.36+f<-.04||Math.abs(u-.5)>.592+f*1.38/cam.ar)continue;
         if(id>=33&&(base>1.09+f||base+height*.827+f*.25<-.048||Math.abs(u-.5)>.531+1.383*f/cam.ar))continue;
@@ -1334,20 +1450,20 @@ class Orchard{
         }else if(tree){
           if(a.low)alpha*=ramp(5.7,12.,depth)*(1.-ramp(.492,1.,height));
         }else if(high){
-          const edge=Math.abs(u-.5)-.35*f/cam.ar;
+          const edge=Math.abs(u-.5-cam.dx)-.35*f/cam.ar;
           const room=1.-inFront*(1.-ramp(.181,.249,edge));
           alpha*=mix(ramp(11.,17.,depth)*room,1.,bird);
           if(id===5)alpha*=1.-ramp(.69,1.39,elevation);
           alpha*=1.-ramp(1.5,1.96,height);
         }else if(!small){
-          alpha*=ramp(7.,19.,depth)*(1.-inFront*.92*(1.-ramp(.22,.416,Math.abs(u-.5)))*ramp(.178,.372,height));
+          alpha*=ramp(7.,19.,depth)*(1.-inFront*.92*(1.-ramp(.22,.416,Math.abs(u-.5-cam.dx)))*ramp(.178,.372,height));
         }else{
           alpha*=ramp(5.8,14.,depth)*(1.-ramp(.421,.799,height));
           if(id>=30){
             // Let a bloom cross the lower frame intact. Thin the very
             // nearest stems only when the lens is down within the grass.
             alpha*=1.-ramp(.53,1.14,elevation);
-            alpha*=1.-ramp(.127,.382,base);
+            alpha*=1.-ramp(.127,.382,base-cam.dy);
             alpha*=1.-ramp(.205,.47,height)*(1.-ramp(1.95,4.69,h));
           }
           alpha*=1.-ramp(.728,1.292,elevation);
@@ -1450,8 +1566,8 @@ class Orchard{
         const land=(RADIUS+x),ray=s/RADIUS;
         const pos=[land*cos(ray)-RADIUS+age*.526*sin(phase),
           -land*sin(ray)+age*.374*cos(phase),.063+f*(.48+.367*sin(phase))];
-        const [u,v,d,p]=cam.project(pos);
-        if(d<=.4||u<-.25||u>1.25||v<-.25||v>1.25)continue;
+        const [u,v,d,p]=cam.project(pos,true);
+        if(d<=.4||u+cam.dx<-.25||u+cam.dx>1.25||v+cam.dy<-.25||v+cam.dy>1.25)continue;
         const span=p*(1.063+2.475*f);
         this.append(u,v,span,span*(.49+.37*f),sin(phase)*f*.643,25,phase,
           level*a*(.476+sim.weather.current[3]*.317),0,1,d-.28);
@@ -1468,13 +1584,13 @@ class Orchard{
         const pos=[pose.tips[s]+age*.304+sin(q)*age*.257+.52*sin(2*age)*age*.25,
           pose.tips[s+1]+age*(3.433+.34*sin(q))+.326*sin(2.488*age),
           pose.tips[s+2]+.24+age*(2.645+.35*cos(q))+.648*sin(1.026*age)];
-        const [x,y,z,p]=c.project(pos);
+        const [x,y,z,p]=c.project(pos,true);
         const w=p*(2.791+age*(1.376+.13*cos(q)))*(i?.688:1.);
-        if(z<1.||x+w/c.ar<0||x-w/c.ar>1||y+w<0||y-w>1)continue;
+        if(z<1.||x+c.dx+w/c.ar<0||x+c.dx-w/c.ar>1||y+c.dy+w<0||y+c.dy-w>1)continue;
         const a=(.565+.061*cos(q))*(1.-ramp(.071,1.,progress))*ramp(0.,.94,life)*(i?.78:1.);
         this.append(x,y,w,w,q+.133*age,12,q,a,0,1,z);
       }
-      const [x,y,z,p]=c.project([pose.tips[s],pose.tips[s+1],pose.tips[s+2]+.324]);
+      const [x,y,z,p]=c.project([pose.tips[s],pose.tips[s+1],pose.tips[s+2]+.324],true);
       const w=p*(i?1.969:2.654)*(1.+.072*cos(t*3.6));
       this.append(x,y,w,w,sin(t),12,0,.61,0,1,z);
     }
@@ -1508,8 +1624,8 @@ class Orchard{
       if(kind===17)y=.072+.34*sy+.033*sin(t+q);
       const side=clamp(c.focal*.079/depth,.0014,.0097)*(kind===16?1.61:kind===17?1.31:1.95);
       const w=side*(kind<=15?.34+.89*Math.abs(sin(t*1.52+q)):1.);
-      const alpha=strength*weight*(kind===17?.55:.887)*ramp(0,.20,Math.abs(x-.5)+.39*Math.abs(y-.5));
-      this.append(x,y,w,side,2.1*t+q,kind,q,alpha,0,1,depth);
+      const alpha=strength*weight*(kind===17?.55:.887)*ramp(0,.20,Math.abs(x-.5-c.dx)+.39*Math.abs(y-.5-c.dy));
+      this.append(x-c.dx,y-c.dy,w,side,2.1*t+q,kind,q,alpha,0,1,depth);
     }
   }
   fill(sim){
@@ -1862,6 +1978,7 @@ class Brush {
     if(u.uEye)g.uniform3fv(u.uEye,c.eye);
     if(u.uLens)g.uniform4fv(u.uLens,c.optics);
     if(u.uPane)g.uniform2f(u.uPane,duet.width,duet.shift);
+    if(u.uFrame)g.uniform2f(u.uFrame,c.dx,c.dy);
     if(u.uSunView)g.uniformMatrix3fv(u.uSunView,false,this.lightView);
     if(u.uJoints)g.uniformMatrix4fv(u.uJoints,false,sim.motion.joint);
     if(u.uMix)g.uniform4fv(u.uMix,sim.weather.current);
@@ -1895,7 +2012,7 @@ class Brush {
       this.checkFB();g.bindFramebuffer(g.FRAMEBUFFER,null);
       this.card={frame,ink,z,w,h};this.rest=null;
     }
-    const key=[sim.distance,c.part,...c.target,c.heading,c.alt,c.goal,c.ar,sim.weather.target,this.mesh.detail].join('|');
+    const key=[sim.distance,c.part,...c.target,c.heading,c.alt,c.goal,c.ar,c.dx,c.dy,sim.weather.target,this.mesh.detail].join('|');
     if(key!==this.rest?.key){
       this.rest={key,index:0,done:false};
       sim.hold=sim.time;
@@ -2477,6 +2594,7 @@ function openPanel(name='',returnFocus=false){
   }
   for(const box of groups)box.hidden=box.id!==name;
   if(name==='music')score.display();
+  if(name==='framing'){framing.display();$('framing').scrollTop=0;}
   if(name==='guide')panorama.tips(false);
   refresh(true);
 }
@@ -2778,6 +2896,7 @@ function draw(ts){
     orbitBy((on('Right')-on('Left'))*dt*1.25,(on('Up')-on('Down'))*dt*.98);
   }
   adapt(dt);
+  framing.tick(dt);
   const scene=duet.linked?duet.frame(ts,dt):(sim.travel(dt,painter.ar),sim);
   score.steps.tick(sim);
   duet.draw(scene);refresh();
@@ -2832,4 +2951,4 @@ canvas.addEventListener('webglcontextrestored',()=>{$('again').hidden=true;begin
 document.addEventListener('visibilitychange',()=>{previous=0;});
 new ResizeObserver(()=>{if(loaded)painter.resize();}).observe(canvas);
 window.addEventListener('online',()=>{if(loaded&&!lost)painter.polish();});
-panels();route();hands();panorama.setup();duet.setup();begin();
+panels();route();hands();panorama.setup();duet.setup();framing.setup();begin();
